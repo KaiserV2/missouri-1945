@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>USS Missouri 1945 — compartment cutaway (deckplans lab)</title>
+<style>
+ html,body{margin:0;height:100%;background:#0d1218;color:#dde;font:12px/1.35 system-ui,sans-serif;overflow:hidden}
+ #ui{position:absolute;left:8px;top:8px;width:250px;max-height:calc(100% - 16px);overflow:auto;background:#141c26e8;border:1px solid #2a3a4c;border-radius:6px;padding:8px}
+ #info{position:absolute;right:8px;top:8px;width:300px;background:#141c26ee;border:1px solid #2a3a4c;border-radius:6px;padding:8px;display:none}
+ h3{margin:2px 0 6px;font-size:13px} label{display:block;margin:2px 0} .row{display:flex;gap:4px;flex-wrap:wrap}
+ .deck{display:inline-block;width:118px} input[type=range]{width:100%} button{background:#24364a;color:#dde;border:1px solid #3a5470;border-radius:4px;padding:2px 6px;cursor:pointer}
+ .sw{display:inline-block;width:10px;height:10px;margin-right:4px;border:1px solid #0006;vertical-align:middle} .lg{display:inline-block;width:118px;font-size:11px}
+ #search{width:100%;box-sizing:border-box;background:#0d1218;color:#dde;border:1px solid #3a5470;padding:3px}
+ #hits div{cursor:pointer;padding:1px 2px} #hits div:hover{background:#24364a}
+ #tip{position:absolute;pointer-events:none;background:#000c;padding:2px 5px;border-radius:3px;display:none;white-space:nowrap}
+ table{border-collapse:collapse} td{padding:1px 4px;vertical-align:top} td:first-child{color:#8aa}
+</style></head><body>
+<div id="ui">
+ <h3>Missouri 1945 · compartments</h3>
+ <div id="stats"></div>
+ <label>Search number / name (EN/中文)<input id="search" placeholder="e.g. A-103L, sick bay, 锅炉"></label><div id="hits"></div>
+ <h3>Decks</h3><div class="row"><button id="all">all</button><button id="none">none</button><button id="sup">superstructure off</button></div><div id="decks"></div>
+ <h3>Slice</h3>
+ <label>Max height (top of shown decks) <span id="hv"></span><input type="range" id="hcut" min="-12" max="34" step="0.1" value="34"></label>
+ <label>Frame range aft of <span id="fv0"></span><input type="range" id="f0" min="-6" max="218" step="1" value="-6"></label>
+ <label>Frame range fwd of <span id="fv1"></span><input type="range" id="f1" min="-6" max="218" step="1" value="218"></label>
+ <label><input type="checkbox" id="half"> cut away starboard half (X-ray section at CL)</label>
+ <label><input type="checkbox" id="ops" checked> openings (white = on plate, orange = 推测 inferred)</label>
+ <label><input type="checkbox" id="edges" checked> edges</label>
+ <label><input type="checkbox" id="hull" checked> deck outlines</label>
+ <label>Opacity <input type="range" id="op" min="0.05" max="1" step="0.05" value="0.35"></label>
+ <h3>Types</h3><div id="legend"></div>
+ <p style="color:#789">Drag: orbit · right-drag/shift: pan · wheel: zoom · click: info · double-click: zoom to room. Coordinates: game metres (x+ bow, y up from DWL, z+ starboard).</p>
+</div>
+<div id="info"></div><div id="tip"></div>
+<script src="viewer/vendor/three.min.js"></script>
+<script src="viewer/data.js"></script>
+<script>
+const D = window.DECKDATA;
+const COLORS = {berthing:'#3c78ff',mess:'#ff9600',galley:'#ff5a28',office:'#b450dc',stateroom:'#9664ff',storeroom:'#96783c',magazine:'#e60000',shell_room:'#c81e3c',
+ handling_room:'#ff3c78',fire_room:'#ff2800',engine_room:'#c83c00',machinery:'#787878',shop:'#00a0a0',passage:'#ffe600',trunk:'#00c800',void:'#bebebe',tank:'#005a8c',
+ head:'#00c8ff',medical:'#ff00c8',control:'#007800',radio:'#5ac85a',barbette:'#5a0000',uptake:'#3c3c3c',misc:'#c8c878',weather_deck:'#96d2ff',turret:'#8c0028',pantry:'#ffb478',laundry:'#78dcdc'};
+const col = t => COLORS[t] || '#c8c8c8';
+const SUPER = ['01','02','03','04','05','06','07','08','09','010','011'];
+const renderer = new THREE.WebGLRenderer({antialias:true}); renderer.setPixelRatio(Math.min(2,devicePixelRatio));
+renderer.setSize(innerWidth, innerHeight); renderer.localClippingEnabled = true; document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color('#0d1218');
+const cam = new THREE.PerspectiveCamera(40, innerWidth/innerHeight, 0.5, 5000);
+scene.add(new THREE.HemisphereLight('#ffffff','#334455',1.0)); const dl = new THREE.DirectionalLight('#ffffff',0.6); dl.position.set(100,200,80); scene.add(dl);
+const halfPlane = new THREE.Plane(new THREE.Vector3(0,0,-1), 0); // keep z<=0 (port half) when enabled
+const clip = [];
+// ---------- build meshes ----------
+const mats = {}, emats = {};
+function mat(t){ if(!mats[t]) mats[t] = new THREE.MeshLambertMaterial({color:col(t),transparent:true,opacity:0.35,depthWrite:false,side:THREE.DoubleSide,clippingPlanes:clip}); return mats[t]; }
+function emat(t){ if(!emats[t]) emats[t] = new THREE.LineBasicMaterial({color:col(t),transparent:true,opacity:0.8,clippingPlanes:clip}); return emats[t]; }
+const rooms = []; const group = new THREE.Group(); scene.add(group);
+const deckGroups = {}; D.decks.forEach(d => { deckGroups[d.d] = new THREE.Group(); group.add(deckGroups[d.d]); });
+for (const c of D.c) {
+  const [uid,num,en,zh,type,deck,y0,y1,polys,armor,frames,ch,area,space,unread] = c;
+  const h = Math.max(0.15, y1 - y0 - (type==='weather_deck'?0:0.05));
+  for (const ring of polys) {
+    if (ring.length < 3) continue;
+    const sh = new THREE.Shape(ring.map(([x,z]) => new THREE.Vector2(x, -z)));
+    const g = new THREE.ExtrudeGeometry(sh, {depth:h, bevelEnabled:false}); g.rotateX(-Math.PI/2); g.translate(0, y0, 0);
+    const m = new THREE.Mesh(g, mat(type)); m.userData = c; m.renderOrder = type==='weather_deck'?2:1;
+    const e = new THREE.LineSegments(new THREE.EdgesGeometry(g, 30), emat(type)); m.add(e);
+    deckGroups[deck].add(m); rooms.push(m);
+  }
+}
+// openings
+const opGroup = new THREE.Group(); scene.add(opGroup); const opBy = {};
+for (const [k,x,y,z,inf,deck] of D.o) { const key = deck+'|'+inf; (opBy[key] = opBy[key] || []).push(x,y+0.3,z); }
+for (const key in opBy) { const [deck, inf] = key.split('|');
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(opBy[key],3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({color: inf==='1'?'#ff9a30':'#ffffff', size:0.9, sizeAttenuation:true, clippingPlanes:clip}));
+  p.userData.deck = deck; opGroup.add(p); }
+// deck outlines
+const hullGroup = new THREE.Group(); scene.add(hullGroup);
+for (const d of D.decks) for (const ring of (d.ol || [])) { if (ring.length < 3) continue;
+  const pts = ring.map(([x,z]) => new THREE.Vector3(x, d.y, z)); pts.push(pts[0].clone());
+  const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({color:'#456', transparent:true, opacity:0.6, clippingPlanes:clip}));
+  l.userData.deck = d.d; hullGroup.add(l);
+}
+// ---------- camera controls (orbit/pan/zoom) ----------
+const target = new THREE.Vector3(0, 5, 0); let rad = 260, th = 0.9, ph = 1.05;
+function upd(){ cam.position.set(target.x + rad*Math.sin(ph)*Math.cos(th), target.y + rad*Math.cos(ph), target.z + rad*Math.sin(ph)*Math.sin(th)); cam.lookAt(target); }
+upd();
+let drag = null, moved = false;
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+renderer.domElement.addEventListener('pointerdown', e => { drag = {x:e.clientX, y:e.clientY, b:(e.button===2||e.shiftKey)?'pan':'rot'}; moved = false; });
+addEventListener('pointerup', e => { if (drag && !moved) pick(e, false); drag = null; });
+addEventListener('pointermove', e => {
+  if (!drag) { hover(e); return; }
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (Math.abs(dx)+Math.abs(dy) > 2) moved = true; drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.b === 'rot') { th += dx*0.006; ph = Math.min(3.1, Math.max(0.05, ph - dy*0.006)); }
+  else { const s = rad*0.0012; const r = new THREE.Vector3().subVectors(cam.position, target).normalize();
+         const right = new THREE.Vector3().crossVectors(r, cam.up).normalize(); const up = new THREE.Vector3().crossVectors(right, r).normalize();
+         target.addScaledVector(right, dx*s).addScaledVector(up, dy*s); }
+  upd();
+});
+renderer.domElement.addEventListener('wheel', e => { rad = Math.min(1500, Math.max(3, rad * Math.exp(e.deltaY*0.001))); upd(); e.preventDefault(); }, {passive:false});
+renderer.domElement.addEventListener('dblclick', e => pick(e, true));
+// ---------- picking ----------
+const ray = new THREE.Raycaster(); const ndc = new THREE.Vector2(); let sel = null, selMat = null;
+const tip = document.getElementById('tip');
+function visibleRooms(){ return rooms.filter(m => m.visible && m.parent.visible); }
+function cast(e){
+  ndc.set(e.clientX/innerWidth*2-1, -e.clientY/innerHeight*2+1); ray.setFromCamera(ndc, cam);
+  let hits = ray.intersectObjects(visibleRooms(), false);
+  if (document.getElementById('half').checked) hits = hits.filter(h => h.point.z <= 0.01);
+  // prefer enclosed rooms over open weather deck and the smallest room hit near the front
+  hits = hits.filter(h => h.object.userData[4] !== 'weather_deck').concat(hits.filter(h => h.object.userData[4] === 'weather_deck'));
+  return hits[0];
+}
+function hover(e){ const h = cast(e); if (!h) { tip.style.display='none'; return; } const c = h.object.userData;
+  tip.textContent = `${c[1]}  ${c[2]} · ${c[3]}`; tip.style.left = (e.clientX+12)+'px'; tip.style.top = (e.clientY+10)+'px'; tip.style.display='block'; }
+function select(m, zoom){
+  if (sel) sel.forEach(x => x.material = selMat);
+  const uid = m.userData[0]; sel = rooms.filter(r => r.userData[0] === uid); selMat = m.material;
+  const hl = new THREE.MeshLambertMaterial({color:'#ffffff', emissive:'#ffff66', emissiveIntensity:0.5, transparent:true, opacity:0.85, side:THREE.DoubleSide, clippingPlanes:clip});
+  sel.forEach(x => x.material = hl);
+  const c = m.userData, [uid_,num,en,zh,type,deck,y0,y1,polys,armor,frames,ch,area,space,unread] = c;
+  const same = D.c.filter(q => q[13] === space && q[0] !== uid).map(q => q[5]);
+  document.getElementById('info').style.display = 'block';
+  document.getElementById('info').innerHTML = `<h3>${num} — ${en}</h3><div style="font-size:14px;margin-bottom:4px">${zh}</div><table>
+   <tr><td>type</td><td><span class="sw" style="background:${col(type)}"></span>${type}</td></tr><tr><td>deck</td><td>${deck}</td></tr>
+   <tr><td>frames</td><td>${frames[0]} – ${frames[1]}</td></tr><tr><td>floor / ceiling</td><td>${y0.toFixed(2)} / ${y1.toFixed(2)} m (game y)</td></tr>
+   <tr><td>clear height</td><td>${ch==null?'open air':ch+' ft ('+(ch*0.3048).toFixed(2)+' m)'}</td></tr><tr><td>area</td><td>${area} ft² (${(area*0.0929).toFixed(1)} m²)</td></tr>
+   <tr><td>inside armor</td><td>${armor?'yes':'no'}</td></tr>${same.length?`<tr><td>same space on</td><td>${same.join(', ')}</td></tr>`:''}
+   ${unread?'<tr><td>label</td><td style="color:#fa0">not fully legible</td></tr>':''}<tr><td>uid</td><td style="font-size:10px">${uid}</td></tr></table>`;
+  if (zoom) { const b = new THREE.Box3(); sel.forEach(x => b.expandByObject(x)); b.getCenter(target); rad = Math.max(8, b.getSize(new THREE.Vector3()).length()*1.6); upd(); }
+}
+function pick(e, zoom){ const h = cast(e); if (h) select(h.object, zoom); }
+// ---------- UI ----------
+const deckDiv = document.getElementById('decks');
+for (const d of D.decks) { const l = document.createElement('label'); l.className = 'deck';
+  l.innerHTML = `<input type="checkbox" checked data-d="${d.d}"> ${d.d} <span style="color:#789">(${d.n})</span>`; deckDiv.appendChild(l); }
+deckDiv.addEventListener('change', applyFilter);
+document.getElementById('all').onclick = () => { deckDiv.querySelectorAll('input').forEach(i => i.checked = true); applyFilter(); };
+document.getElementById('none').onclick = () => { deckDiv.querySelectorAll('input').forEach(i => i.checked = false); applyFilter(); };
+document.getElementById('sup').onclick = () => { deckDiv.querySelectorAll('input').forEach(i => { if (SUPER.includes(i.dataset.d)) i.checked = false; }); applyFilter(); };
+['hcut','f0','f1','half','ops','edges','hull','op'].forEach(id => document.getElementById(id).addEventListener('input', applyFilter));
+function applyFilter(){
+  const on = {}; deckDiv.querySelectorAll('input').forEach(i => on[i.dataset.d] = i.checked);
+  for (const d in deckGroups) deckGroups[d].visible = !!on[d];
+  const hc = +document.getElementById('hcut').value, f0 = +document.getElementById('f0').value, f1 = +document.getElementById('f1').value;
+  document.getElementById('hv').textContent = hc.toFixed(1)+' m'; document.getElementById('fv0').textContent = 'fr '+f0; document.getElementById('fv1').textContent = 'fr '+f1;
+  const fa = Math.min(f0,f1), fb = Math.max(f0,f1);
+  for (const m of rooms) { const c = m.userData; m.visible = c[7] <= hc + 0.01 && c[10][1] >= fa && c[10][0] <= fb; m.children[0].visible = document.getElementById('edges').checked; }
+  clip.length = 0; if (document.getElementById('half').checked) clip.push(halfPlane);
+  const xa = (105.775 - fb)*1.2192, xb = (105.775 - fa)*1.2192;
+  if (fa > -6) clip.push(new THREE.Plane(new THREE.Vector3(-1,0,0), xb)); if (fb < 218) clip.push(new THREE.Plane(new THREE.Vector3(1,0,0), -xa));
+  if (clip.length !== (applyFilter.nc ?? -1)) { applyFilter.nc = clip.length; [...Object.values(mats), ...Object.values(emats)].forEach(m => m.needsUpdate = true); opGroup.children.forEach(p => p.material.needsUpdate = true); hullGroup.children.forEach(l => l.material.needsUpdate = true); }
+  const op = +document.getElementById('op').value; for (const k in mats) mats[k].opacity = op;
+  opGroup.visible = document.getElementById('ops').checked; opGroup.children.forEach(p => p.visible = !!on[p.userData.deck]);
+  hullGroup.visible = document.getElementById('hull').checked; hullGroup.children.forEach(l => l.visible = !!on[l.userData.deck]);
+  const n = rooms.filter(m => m.visible && m.parent.visible).length; document.getElementById('stats').textContent = `${D.c.length} compartments · ${D.o.length} openings · ${n} polys shown`;
+}
+const leg = document.getElementById('legend'); const types = [...new Set(D.c.map(c => c[4]))].sort();
+leg.innerHTML = types.map(t => `<span class="lg"><span class="sw" style="background:${col(t)}"></span>${t}</span>`).join('');
+const sIn = document.getElementById('search'), hits = document.getElementById('hits');
+sIn.addEventListener('input', () => { const q = sIn.value.trim().toLowerCase(); hits.innerHTML = '';
+  if (q.length < 2) return;
+  const res = D.c.filter(c => (c[1]+' '+c[2]+' '+c[3]).toLowerCase().includes(q)).slice(0, 40);
+  for (const c of res) { const d = document.createElement('div'); d.textContent = `${c[5]} · ${c[1]} ${c[2]}`; d.onclick = () => { const m = rooms.find(r => r.userData[0] === c[0]); if (m) select(m, true); }; hits.appendChild(d); } });
+applyFilter();
+addEventListener('resize', () => { cam.aspect = innerWidth/innerHeight; cam.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+(function loop(){ requestAnimationFrame(loop); renderer.render(scene, cam); })();
+window.__viewer = {rooms, select, cam, target, upd, applyFilter, setView:(t,p,r,x,y,z)=>{th=t;ph=p;rad=r;target.set(x,y,z);upd();}};
+</script></body></html>
